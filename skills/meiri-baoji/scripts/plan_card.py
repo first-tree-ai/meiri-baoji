@@ -20,9 +20,10 @@ The spec is JSON built from this user's own plan (never reuse another person's d
 Everything except "title" is optional. "kind" picks a color: legs, push, pull, cardio,
 core, mobility, rest, meal, or any other word (falls back to a neutral color).
 """
+# An HTML page drawn by the Cloud Computer's toolbox renderer (takumi); see _common.render_html.
 import sys
 
-from _common import font_loader, read_spec, require_pillow, wrap
+from _common import FONTS, esc, read_spec, render_html
 
 USAGE = __doc__
 
@@ -31,13 +32,53 @@ COLORS = {
     "core": (90, 90, 100), "mobility": (40, 150, 160), "meal": (230, 140, 50), "rest": (150, 150, 150),
 }
 DEFAULT = (110, 120, 140)
-BG, INK, SUB, WHITE = (246, 243, 236), (34, 34, 38), (110, 108, 104), (255, 255, 255)
 W, M = 1200, 48
-ROW_H, HEAD_H = 46, 76
 
 
 def color(kind):
-    return COLORS.get(str(kind or "").lower(), DEFAULT)
+    return "rgb(%d,%d,%d)" % COLORS.get(str(kind or "").lower(), DEFAULT)
+
+
+def week_html(spec, week):
+    days = "".join(f"""<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:6px;height:130px;
+        padding:12px 6px 0;border-radius:16px;background-color:{color(item.get("kind"))};color:#FFFFFF">
+        <div style="font-size:24px">{esc(item.get("day", ""))}</div>
+        <div style="display:flex;flex:1;align-items:center;font-size:26px;line-height:32px;text-align:center">
+          {esc(item.get("label", ""))}</div></div>""" for item in week)
+    return f"""<div style="display:flex;flex-direction:column;gap:20px">
+      <div style="font-size:34px">{esc(spec.get("week_title", "一周安排"))}</div>
+      <div style="display:flex;gap:12px">{days}</div></div>"""
+
+
+def session_html(session):
+    c = color(session.get("kind"))
+    rows = ""
+    for row in session.get("rows") or []:
+        sets = (f'<div style="flex:1;font-size:27px">{esc(row["sets"])}</div>' if row.get("sets") else "")
+        tag = (f"""<div style="display:flex;align-items:center;height:32px;padding:0 14px;border-radius:12px;
+            background-color:{c};color:#FFFFFF;font-size:21px">{esc(row["tag"])}</div>""" if row.get("tag") else "")
+        rows += f"""<div style="display:flex;align-items:center;gap:16px;min-height:46px">
+          <div style="{"width:640px" if sets else "flex:1"};font-size:27px;line-height:46px">{esc(row.get("name", ""))}</div>
+          {sets}{tag}</div>"""
+    footer = (f'<div style="font-size:23px;line-height:34px;color:rgb(110,108,104);padding-top:8px">'
+              f'{esc(session["footer"])}</div>' if session.get("footer") else "")
+    duration = (f'<div style="font-size:26px">{esc(session["duration"])}</div>' if session.get("duration") else "")
+    return f"""<div style="display:flex;flex-direction:column;border-radius:22px;background-color:#FFFFFF;overflow:hidden">
+      <div style="display:flex;align-items:center;height:76px;padding:0 28px;background-color:{c};color:#FFFFFF">
+        <div style="width:102px;font-size:30px">{esc(session.get("day", ""))}</div>
+        <div style="flex:1;font-size:32px">{esc(session.get("title", ""))}</div>{duration}</div>
+      <div style="display:flex;flex-direction:column;padding:16px 28px 16px 32px">{rows}{footer}</div></div>"""
+
+
+def rules_html(spec, rules, footnote):
+    items = "".join(f"""<div style="display:flex;gap:20px;font-size:24px;line-height:36px">
+        <div style="width:12px;height:12px;margin-top:12px;border-radius:6px;background-color:{color("legs")}"></div>
+        <div style="flex:1">{esc(rule)}</div></div>""" for rule in rules)
+    foot = (f'<div style="font-size:20px;line-height:34px;color:rgb(110,108,104)">{esc(footnote)}</div>'
+            if footnote else "")
+    return f"""<div style="display:flex;flex-direction:column;gap:14px;padding:30px 32px;border-radius:22px;
+        background-color:rgb(255,244,230)">
+      <div style="font-size:34px;margin-bottom:12px">{esc(spec.get("rules_title", "要点"))}</div>{items}{foot}</div>"""
 
 
 def main():
@@ -45,101 +86,24 @@ def main():
     out = sys.argv[1]
     if not spec.get("title"):
         sys.exit("spec needs a title")
-    require_pillow()
-    from PIL import Image, ImageDraw
-
-    F = font_loader()
-    probe = ImageDraw.Draw(Image.new("RGB", (W, 10)))
     subtitle = spec.get("subtitle") or []
     if isinstance(subtitle, str):
         subtitle = [subtitle]
     week = spec.get("week") or []
-    sessions = spec.get("sessions") or []
     rules = spec.get("rules") or []
     footnote = spec.get("footnote") or ""
-
-    def session_rows(session):
-        rows = []
-        for row in session.get("rows") or []:
-            name_lines = wrap(probe, row.get("name", ""), F(27), 640 if row.get("sets") else 860)
-            rows.append((name_lines, row.get("sets", ""), row.get("tag", "")))
-        return rows
-
-    prepared = [(s, session_rows(s), wrap(probe, s.get("footer", ""), F(23), W - 2 * M - 64)) for s in sessions]
-
-    def session_height(rows, footer_lines):
-        return HEAD_H + 16 + sum(max(1, len(r[0])) * ROW_H for r in rows) + 16 + 34 * len(footer_lines)
-
-    rule_lines = [wrap(probe, r, F(24), W - 2 * M - 100) for r in rules]
-    foot_lines = wrap(probe, footnote, F(20), W - 2 * M - 64)
-    rules_h = (90 + sum(len(l) * 36 + 14 for l in rule_lines) + 34 * len(foot_lines) + 30) if (rules or footnote) else 0
-    top = 150 + 48 * len(subtitle) + 30
-    week_h = 230 if week else 0
-    H = top + week_h + sum(session_height(r, f) + 24 for _, r, f in prepared) + rules_h + 40
-
-    img = Image.new("RGB", (W, H), BG)
-    d = ImageDraw.Draw(img)
-    d.text((M, 56), spec["title"], font=F(64), fill=INK)
-    for i, line in enumerate(subtitle):
-        d.text((M, 150 + i * 48), line, font=F(30 if i == 0 else 26), fill=INK if i == 0 else SUB)
-
-    y = top
+    head = "".join(f'<div style="font-size:{30 if i == 0 else 26}px;line-height:48px;color:{"rgb(34,34,38)" if i == 0 else "rgb(110,108,104)"}">'
+                   f"{esc(line)}</div>" for i, line in enumerate(subtitle))
+    parts = [f"""<div style="display:flex;flex-direction:column;gap:14px">
+        <div style="font-size:64px;line-height:1.3">{esc(spec["title"])}</div><div style="display:flex;flex-direction:column">{head}</div></div>"""]
     if week:
-        d.text((M, y), spec.get("week_title", "一周安排"), font=F(34), fill=INK)
-        n = len(week)
-        gap = 12
-        cw = (W - 2 * M - gap * (n - 1)) // n
-        for i, item in enumerate(week):
-            x = M + i * (cw + gap)
-            d.rounded_rectangle((x, y + 60, x + cw, y + 190), 16, fill=color(item.get("kind")))
-            d.text((x + cw // 2, y + 85), item.get("day", ""), font=F(24), fill=WHITE, anchor="mm")
-            label_lines = wrap(probe, item.get("label", ""), F(26), cw - 12)[:2]
-            base = y + 140 if len(label_lines) == 1 else y + 125
-            for j, line in enumerate(label_lines):
-                d.text((x + cw // 2, base + j * 32), line, font=F(26), fill=WHITE, anchor="mm")
-        y += week_h
-
-    for session, rows, footer_lines in prepared:
-        h = session_height(rows, footer_lines)
-        c = color(session.get("kind"))
-        d.rounded_rectangle((M, y, W - M, y + h), 22, fill=WHITE)
-        d.rounded_rectangle((M, y, W - M, y + HEAD_H), 22, fill=c)
-        d.rectangle((M, y + HEAD_H - 22, W - M, y + HEAD_H), fill=c)
-        d.text((M + 28, y + HEAD_H // 2), session.get("day", ""), font=F(30), fill=WHITE, anchor="lm")
-        d.text((M + 130, y + HEAD_H // 2), session.get("title", ""), font=F(32), fill=WHITE, anchor="lm")
-        if session.get("duration"):
-            d.text((W - M - 28, y + HEAD_H // 2), session["duration"], font=F(26), fill=WHITE, anchor="rm")
-        ry = y + HEAD_H + 16
-        for name_lines, sets, tag in rows:
-            for k, line in enumerate(name_lines or [""]):
-                d.text((M + 32, ry + ROW_H // 2 + k * ROW_H), line, font=F(27), fill=INK, anchor="lm")
-            if sets:
-                d.text((M + 700, ry + ROW_H // 2), sets, font=F(27), fill=INK, anchor="lm")
-            if tag:
-                tw = d.textlength(tag, font=F(21)) + 28
-                tx = W - M - 28 - tw
-                d.rounded_rectangle((tx, ry + 7, tx + tw, ry + ROW_H - 7), 12, fill=c)
-                d.text((tx + tw / 2, ry + ROW_H // 2), tag, font=F(21), fill=WHITE, anchor="mm")
-            ry += max(1, len(name_lines)) * ROW_H
-        for k, line in enumerate(footer_lines):
-            d.text((M + 32, ry + 18 + k * 34), line, font=F(23), fill=SUB, anchor="lm")
-        y += h + 24
-
-    if rules_h:
-        d.rounded_rectangle((M, y, W - M, y + rules_h), 22, fill=(255, 244, 230))
-        d.text((M + 32, y + 30), spec.get("rules_title", "要点"), font=F(34), fill=INK)
-        ry = y + 90
-        for lines in rule_lines:
-            d.ellipse((M + 34, ry + 11, M + 46, ry + 23), fill=COLORS["legs"])
-            for k, line in enumerate(lines):
-                d.text((M + 64, ry + 17 + k * 36), line, font=F(24), fill=INK, anchor="lm")
-            ry += len(lines) * 36 + 14
-        for k, line in enumerate(foot_lines):
-            d.text((M + 32, ry + 10 + k * 34), line, font=F(20), fill=SUB, anchor="lm")
-        y += rules_h
-
-    img = img.crop((0, 0, W, y + 40))
-    img.save(out)
+        parts.append(week_html(spec, week))
+    parts += [session_html(s) for s in spec.get("sessions") or []]
+    if rules or footnote:
+        parts.append(rules_html(spec, rules, footnote))
+    page = f"""<div style="display:flex;flex-direction:column;gap:24px;padding:48px {M}px 40px;
+        background-color:rgb(246,243,236);color:rgb(34,34,38);font-family:{FONTS};line-height:1.4">{"".join(parts)}</div>"""
+    render_html(page, out, W)
     print(out)
 
 

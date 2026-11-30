@@ -8,16 +8,23 @@ usage: python3 checkin_card.py <kind> <out.png> [spec.json | -]
 
 kind is meal, workout, daily or weekly; "style" in the JSON is A (poster), B (magazine) or C (dashboard). After drawing,
 the script checks its own layout and prints "OK <out.png>" (send it as is), "WARN: …" (fix the JSON once) or exits with
-"NOT_ENOUGH_DATA: …" (reply in text).
+"NOT_ENOUGH_DATA: …" or "NO_RENDERER: …" (reply in text).
 """
+# The card is laid out here as HTML and drawn by the Cloud Computer's toolbox renderer (takumi through
+# /opt/opentag/pi/render.cjs, see render_card.cjs) with the image's Noto Sans SC and colour emoji fonts. Pillow only
+# opens, analyses and crops the photos. Text is placed by its baseline and measured with the same font files, so the
+# layout check below sees what takumi draws.
+import base64
 import datetime
+import html
+import io
 import json
 import math
 import os
 import re
 import sys
 
-from _common import NO_LINE_START, font_loader, require_pillow
+from _common import NO_LINE_START, render_html, require_pillow
 
 USAGE = __doc__
 KINDS = ("meal", "workout", "daily", "weekly")
@@ -29,6 +36,7 @@ STYLES = {"a": "A", "poster": "A", "海报": "A", "b": "B", "magazine": "B", "�
           "面板": "C"}
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, "..", "assets")
+FONT_DIR = os.environ.get("OPENTAG_RENDER_FONTS", "/usr/share/fonts/opentype/opentag")
 
 W, H = 1080, 1440
 TEAL = (0, 211, 186)
@@ -46,43 +54,220 @@ CORAL = (255, 102, 92)
 BAR_COLORS = (TEAL, AMBER, CORAL)
 MIN_PX = 38                 # nothing on a card is smaller than this (about 14 pt on a phone)
 
-Image = ImageDraw = ImageFont = ImageFilter = F = None
+Image = ImageFilter = None
 # Text, bars and tiles drawn on the card, for the overlap check (tests/check_cards.py).
 LAYOUT = []
-# Where the top and the middle of a CJK line sit above its baseline, as a share of the font size. Fonts disagree
-# about ascender height (Noto Sans CJK on Linux puts "top" ~0.26 em lower than macOS Heiti), so every system-font
-# text is placed by its baseline with these fixed offsets and lands in the same spot on every machine.
-TOP_TO_BASELINE, MIDDLE_TO_BASELINE = 0.86, 0.36
+# Where the top and the middle of a CJK line sit above its baseline, as a share of the font size (the layout code
+# places text by "top", "middle" or baseline); and where takumi puts the baseline in a line box one font size high
+# (Noto Sans SC: (1 - ascent - descent) / 2 + ascent = 0.936).
+TOP_TO_BASELINE, MIDDLE_TO_BASELINE, BASELINE_IN_LINE = 0.86, 0.36, 0.936
 
 
-def draw(im):
-    """ImageDraw that anchors system-font text on its baseline and records what it draws."""
+# ---------- text measurement: the advance widths of the fonts takumi draws with ----------
 
-    class Draw(ImageDraw.ImageDraw):
-        def text(self, xy, text, fill=None, font=None, anchor=None, **kw):
-            x, y = xy
-            anchor = anchor or "la"
-            if not str(getattr(font, "path", "")).endswith("xiaota-wordmark.ttf"):
-                if anchor[1] == "a":
-                    y, anchor = y + TOP_TO_BASELINE * font.size, anchor[0] + "s"
-                elif anchor[1] == "m":
-                    y, anchor = y + MIDDLE_TO_BASELINE * font.size, anchor[0] + "s"
-            super().text((x, y), text, fill=fill, font=font, anchor=anchor, **kw)
-            if text.strip():
-                LAYOUT.append(("text", self.textbbox((x, y), text, font=font, anchor=anchor), text))
+class Font:
+    def __init__(self, size):
+        self.size = size
 
-    return Draw(im)
+
+_ADVANCES = {}
+
+
+def _face(bold):
+    """Advance width (em) of a character in Noto Sans SC Regular or Bold, read with fontTools (in the image's Python
+    packages); None when the font or fontTools is missing or the character is not in it."""
+    if bold not in _ADVANCES:
+        try:
+            from fontTools.ttLib import TTFont
+
+            font = TTFont(os.path.join(FONT_DIR, "NotoSansSC-%s.otf" % ("Bold" if bold else "Regular")), lazy=True)
+            cmap, hmtx, em = font.getBestCmap(), font["hmtx"], font["head"].unitsPerEm
+            _ADVANCES[bold] = lambda ch: hmtx[cmap[ord(ch)]][0] / em if ord(ch) in cmap else None
+        except Exception:
+            _ADVANCES[bold] = lambda ch: None
+    return _ADVANCES[bold]
+
+
+_WIDTHS = {}
+
+
+def char_width(ch, bold):
+    key = (ch, bold)
+    if key not in _WIDTHS:
+        w = _face(bold)(ch)
+        if w is None:
+            o = ord(ch)
+            if o in (0x200D, 0xFE0F) or 0xFE00 <= o <= 0xFE0F:
+                w = 0.0
+            elif o >= 0x1F000 or 0x2600 <= o <= 0x27BF:
+                w = 1.245  # Noto Color Emoji
+            elif o < 0x80:
+                w = 0.27 if ch in " .,:;!|'il" else 0.6 if ch.isdigit() else 0.58
+            else:
+                w = 1.0
+        _WIDTHS[key] = w
+    return _WIDTHS[key]
+
+
+def text_width(text, size, bold=False):
+    return sum(char_width(ch, bold) for ch in str(text)) * size
+
+
+# ---------- the card: Pillow-style drawing calls that build an HTML page for takumi ----------
+
+QUOTES = "“”‘’「」『』"
+
+
+def ink(text):
+    """How far the ink of a line rises above and drops below its baseline, in em: digits and Latin capitals rise
+    about 0.74 and sit on the baseline, Chinese rises 0.86 and drops 0.12."""
+    text = str(text)
+    rise = 0.74 if text.isascii() else TOP_TO_BASELINE
+    drop = 0.12 if not text.isascii() or any(c in "gjpqy,;()[]{}/" for c in text) else 0.02
+    return rise, drop
+
+
+def css(color, alpha=None):
+    if alpha is None and len(color) == 4:
+        color, alpha = color[:3], color[3] / 255
+    if alpha is None:
+        return "rgb(%d,%d,%d)" % tuple(color[:3])
+    return "rgba(%d,%d,%d,%.3f)" % (tuple(color[:3]) + (alpha,))
+
+
+def px(v):
+    return ("%.1f" % v).rstrip("0").rstrip(".") + "px"
+
+
+def place(box):
+    x0, y0, x1, y1 = box
+    return "position:absolute;left:%s;top:%s;width:%s;height:%s" % (px(x0), px(y0), px(x1 - x0), px(y1 - y0))
+
+
+def data_url(img, quality=88):
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=quality)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def file_url(path):
+    with open(path, "rb") as f:
+        return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+
+
+class Card:
+    """A 1080×1440 card as absolutely placed HTML elements, in drawing order. The methods take the same arguments as
+    Pillow's ImageDraw (boxes are (x0, y0, x1, y1); text is anchored "l"/"m"/"r" by "a"/"m"/"s"), so the layouts keep
+    their coordinates."""
+
+    def __init__(self, background):
+        self.background = background
+        self.parts = []
+
+    def add(self, part):
+        self.parts.append(part)
+
+    def rounded_rectangle(self, box, radius=0, fill=None, outline=None, width=1):
+        style = place(box)
+        if fill is not None:
+            style += ";background-color:" + css(fill)
+        if outline is not None:
+            style += ";border:%s solid %s" % (px(width), css(outline))
+        if radius:
+            style += ";border-radius:" + px(radius)
+        self.add('<div style="%s"></div>' % style)
+
+    def rectangle(self, box, fill=None):
+        x0, y0, x1, y1 = box  # Pillow's rectangle includes its last row and column
+        self.rounded_rectangle((x0, y0, x1 + 1, y1 + 1), 0, fill=fill)
+
+    def ellipse(self, box, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = box
+        self.rounded_rectangle(box, (x1 - x0) / 2, fill=fill, outline=outline, width=width)
+
+    def ring(self, cx, cy, r, w, frac, color, track):
+        """A track circle and a clockwise arc from 12 o'clock, the stroke inside radius r (as Pillow draws it)."""
+        c = 2 * math.pi * (r - w / 2)
+        arc = ('<circle cx="%g" cy="%g" r="%g" fill="none" stroke="%s" stroke-width="%g" stroke-dasharray="%g %g" '
+               'transform="rotate(-90 %g %g)"/>' % (r, r, r - w / 2, css(color), w, c * min(frac, 1), c, r, r)
+               if frac > 0 else "")
+        self.add('<svg style="%s" width="%g" height="%g" viewBox="0 0 %g %g"><circle cx="%g" cy="%g" r="%g" '
+                 'fill="none" stroke="%s" stroke-width="%g"/>%s</svg>'
+                 % (place((cx - r, cy - r, cx + r, cy + r)), 2 * r, 2 * r, 2 * r, 2 * r, r, r, r - w / 2, css(track),
+                    w, arc))
+
+    def gradient(self, box, stops, radius=None):
+        """A vertical gradient: stops are (offset 0–1, colour, alpha). radius: a CSS border-radius."""
+        style = place(box) + ";background-image:linear-gradient(180deg, %s)" % ", ".join(
+            "%s %.1f%%" % (css(c, a), o * 100) for o, c, a in stops)
+        if radius:
+            style += ";border-radius:" + radius
+        self.add('<div style="%s"></div>' % style)
+
+    def photo(self, img, box, radius=0):
+        style = place(box) + (";border-radius:" + px(radius) if radius else "")
+        self.add('<img src="%s" style="%s"/>' % (data_url(img), style))
+
+    def image_file(self, path, box):
+        self.add('<img src="%s" style="%s"/>' % (file_url(path), place(box)))
+
+    def textlength(self, text, font=None, bold=True):
+        return text_width(text, font.size, bold)
+
+    def textbbox(self, xy, text, font=None, anchor="la"):
+        """The ink box of baseline-anchored text: digits and Latin rise about 0.74 em, Chinese about 0.86 em."""
+        x, y = xy
+        size = font.size
+        w = text_width(text, size, True)
+        x -= w / 2 if anchor[0] == "m" else w if anchor[0] == "r" else 0
+        rise, drop = ink(text)
+        return (x, y - rise * size, x + w, y + drop * size)
+
+    def text(self, xy, text, fill=None, font=None, anchor=None, stroke_width=0, stroke_fill=None, **_):
+        """Text on one line; bold when a stroke is asked for (the layouts' bold). Recorded for the layout check."""
+        x, y = xy
+        anchor = anchor or "la"
+        size = font.size
+        if anchor[1] == "a":
+            y += TOP_TO_BASELINE * size
+        elif anchor[1] == "m":
+            y += MIDDLE_TO_BASELINE * size
+        bold = bool(stroke_width)
+        w = text_width(text, size, bold)
+        top = y - BASELINE_IN_LINE * size
+        if anchor[0] == "m":
+            box, justify, x0 = (x - 2000, top, x + 2000, top + size), "center", x - w / 2
+        elif anchor[0] == "r":
+            box, justify, x0 = (x - 4000, top, x, top + size), "flex-end", x - w
+        else:
+            box, justify, x0 = (x, top, x + 4000, top + size), "flex-start", x
+        self.add('<div style="%s;display:flex;justify-content:%s;font-size:%s;line-height:%s;font-weight:%d;'
+                 'color:%s;white-space:nowrap">%s</div>'
+                 % (place(box), justify, px(size), px(size), 700 if bold else 400, css(fill), html.escape(str(text))))
+        if str(text).strip(QUOTES + " "):  # a decorative quote mark alone is not checked
+            rise, drop = ink(text)
+            LAYOUT.append(("text", (x0, y - rise * size, x0 + w, y + drop * size), str(text)))
+
+    def html(self):
+        return ('<div style="position:relative;display:flex;width:%dpx;height:%dpx;overflow:hidden;'
+                "background-color:%s;font-family:'Noto Sans SC','Noto Color Emoji',sans-serif\">%s</div>"
+                % (W, H, css(self.background), "".join(self.parts)))
+
+    def save(self, out):
+        """Draws the page with the toolbox renderer; exits NO_RENDERER where there is none."""
+        render_html(self.html(), out, W, H)
+
+
+def draw(card):
+    return card
 
 
 def mark(kind, box):
     LAYOUT.append((kind, tuple(int(v) for v in box), ""))
 
 
-def phone_fonts(load):
-    def font(size):
-        return load(max(int(size), MIN_PX))
-
-    return font
+def F(size):
+    return Font(max(int(size), MIN_PX))
 
 
 def tw(d, text, size):
@@ -90,10 +275,10 @@ def tw(d, text, size):
 
 
 def txt(d, xy, text, size, fill, anchor="la", bold=False):
-    """Text; bold thickens it with a same-colour stroke (no bold CJK font ships on every machine)."""
+    """Text in Noto Sans SC, bold in its Bold face."""
     kw = {"stroke_width": max(1, size // 36), "stroke_fill": fill} if bold else {}
     d.text(xy, text, font=F(size), fill=fill, anchor=anchor, **kw)
-    return tw(d, text, size)
+    return text_width(text, F(size).size, bold)
 
 
 def fit(d, text, size, width, min_size=None):
@@ -161,27 +346,19 @@ def lines_of(d, text, size, width, limit):
     return lines[:limit - 1] + [last.rstrip("，、,;；") + "…"]
 
 
+CHIP = os.path.join(ASSETS, "brand-chip.png")  # logo + 小塔 in the wordmark font + 薄肌搭子, drawn by takumi
+CHIP_W, CHIP_H = 317, 60
+
+
 def brand_chip(im, x_right, y):
     """Solid white capsule: @ mark on white, 小塔 in the teal wordmark, 薄肌搭子 in dark grey."""
-    wordmark = ImageFont.truetype(os.path.join(ASSETS, "xiaota-wordmark.ttf"), 34)
-    d = draw(im)
-    h = 60
-    w = int(16 + 40 + 10 + d.textlength("小塔", font=wordmark) + 12 + tw(d, "薄肌搭子", MIN_PX) + 24)
-    x = x_right - w
-    d.rounded_rectangle((x, y, x + w, y + h), h // 2, fill=WHITE)
-    logo = Image.open(os.path.join(ASSETS, "xiaota-mark.png")).convert("RGBA").resize((40, 40), Image.LANCZOS)
-    im.paste(logo, (x + 16, y + 10), logo)
-    tx = x + 66
-    d.text((tx, y + h // 2), "小塔", font=wordmark, fill=TEAL, anchor="lm")
-    d.text((tx + d.textlength("小塔", font=wordmark) + 12, y + h // 2), "薄肌搭子", font=F(MIN_PX), fill=(70, 70, 75),
-           anchor="lm")
+    x = x_right - CHIP_W
+    im.image_file(CHIP, (x, y, x_right, y + CHIP_H))
     return x
 
 
 def ring(d, cx, cy, r, w, frac, color, track):
-    d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=track, width=w)
-    if frac > 0:
-        d.arc((cx - r, cy - r, cx + r, cy + r), -90, -90 + 360 * min(frac, 1), fill=color, width=w)
+    d.ring(cx, cy, r, w, frac, color, track)
 
 
 def bar(d, x0, x1, y, frac, color, h=24, track=TRACK):
@@ -232,12 +409,6 @@ def cover(img, w, h, focus=(0.5, 0.5)):
     x = min(max(int(img.width * focus[0] - w / 2), 0), img.width - w)
     y = min(max(int(img.height * focus[1] - h / 2), 0), img.height - h)
     return img.crop((x, y, x + w, y + h))
-
-
-def round_mask(w, h, r):
-    m = Image.new("L", (w * 3, h * 3), 0)
-    ImageDraw.Draw(m).rounded_rectangle((0, 0, w * 3 - 1, h * 3 - 1), r * 3, fill=255)
-    return m.resize((w, h), Image.LANCZOS)
 
 
 def load_photos(spec):
@@ -331,9 +502,7 @@ def collage(im, box, photos, r=0, gap=10, plus_top=False):
         photos = [photos[i] for i in keep]
     boxes = tile_boxes(tuple(int(v) for v in box), len(photos), gap)
     for (img, focus, _), (a, b, c, e) in zip(photos, boxes):
-        w, h = c - a, e - b
-        piece = cover(img, w, h, focus)
-        im.paste(piece, (a, b), round_mask(w, h, r) if r else None)
+        im.photo(cover(img, c - a, e - b, focus), (a, b, c, e), r)
     if extra and plus_top:  # text sits over the bottom of the photo: show "+N" as a pill in the top-right corner
         d = draw(im)
         pw = tw(d, "+%d" % extra, 48) + 48
@@ -342,17 +511,12 @@ def collage(im, box, photos, r=0, gap=10, plus_top=False):
         txt(d, (bx1 - pw / 2, by0 + 38), "+%d" % extra, 48, WHITE, "mm", bold=True)
     elif extra:
         a, b, c, e = boxes[-1]
-        shade = (round_mask(c - a, e - b, r) if r else Image.new("L", (c - a, e - b), 255)).point(lambda v: v * 150 // 255)
-        im.paste(Image.new("RGB", (c - a, e - b), (0, 0, 0)), (a, b), shade)
-        # "+N" sits high in the tile when text is laid over the bottom of the photo
+        im.rounded_rectangle((a, b, c, e), r, fill=(0, 0, 0, 150))
         txt(draw(im), ((a + c) / 2, (b + e) / 2), "+%d" % extra, 96, WHITE, "mm", bold=True)
 
 
 def shade_top(im, h=230, alpha=170):
-    g = Image.new("L", (1, h))
-    for y in range(h):
-        g.putpixel((0, y), int(alpha * (1 - y / h)))
-    im.paste(Image.new("RGB", (W, h), (0, 0, 0)), (0, 0), g.resize((W, h)))
+    im.gradient((0, 0, W, h), [(0, (0, 0, 0), alpha / 255), (1, (0, 0, 0), 0)])
 
 
 # ---------- data clean-up ----------
@@ -710,19 +874,17 @@ A_PANEL = (40, 43, 46)
 
 def fade(im, y0, y1, alpha):
     """Darken the photo from y0 (clear) to y1 (alpha), solid below, so white type stays readable."""
-    g = Image.new("L", (1, H), 0)
-    for y in range(H):
-        g.putpixel((0, y), 0 if y < y0 else int(alpha * min(1, (y - y0) / max(1, y1 - y0))))
-    im.paste(Image.new("RGB", (W, H), A_BG), (0, 0), g.resize((W, H)))
+    y0, y1 = max(0, min(y0, H)), max(0, min(y1, H))
+    im.gradient((0, 0, W, H), [(y0 / H, A_BG, 0), (max(y1, y0 + 1) / H, A_BG, alpha / 255), (1, A_BG, alpha / 255)])
 
 
 def style_a(st):
     """Big-type poster: the photo fills the card (darkened at the bottom) or a near-black page; teal only for accents."""
-    im = Image.new("RGB", (W, H), A_BG)
+    im = Card(A_BG)
     if st.get("backdrop"):
         img, focus, _ = st["backdrop"][0]
-        im.paste(cover(img, W, H, focus), (0, 0))
-        im.paste(Image.new("RGB", (W, H), A_BG), (0, 0), Image.new("L", (W, H), 175))
+        im.photo(cover(img, W, H, focus), (0, 0, W, H))
+        im.rounded_rectangle((0, 0, W, H), 0, fill=A_BG + (175,))
     d = draw(im)
     photos = st.get("photos")
     facts = st.get("facts_ab") or st.get("facts") or []
@@ -888,7 +1050,7 @@ def b_list(d, x0, x1, y, rows, two_col, rh):
 def style_b_meal(st):
     """Cream meal page: what was eaten in big type on its photo, the sentence under it; below, the calories as one
     big number beside a short macro list."""
-    im = Image.new("RGB", (W, H), CREAM)
+    im = Card(CREAM)
     d = draw(im)
     big, s1, s2 = st["mast"]
     brand_chip(im, W - 56, 48)
@@ -912,13 +1074,8 @@ def style_b_meal(st):
     over = len(dl) * 84 + (16 if dl and hl else 0) + len(hl) * 56
     if over:
         sh = over + 160
-        g = Image.new("L", (1, sh))
-        for i in range(sh):
-            g.putpixel((0, i), int(225 * min(1, i / (sh * 0.65))))
-        from PIL import ImageChops
-
-        mask = ImageChops.multiply(g.resize((W - 112, sh)), round_mask(W - 112, p, 10).crop((0, p - sh, W - 112, p)))
-        im.paste(Image.new("RGB", (W - 112, sh), (0, 0, 0)), (56, int(top + p - sh)), mask)
+        im.gradient((56, top + p - sh, W - 56, top + p), [(0, (0, 0, 0), 0), (0.65, (0, 0, 0), 225 / 255),
+                                                          (1, (0, 0, 0), 225 / 255)], "0 0 10px 10px")
         ty = top + p - over - 36
         for line in dl:
             txt(d, (96, ty + 42), line, ds, WHITE, "lm", bold=True)
@@ -946,7 +1103,7 @@ def style_b_menu(st):
     """Meal with 2+ dishes: the photo fills the card (it shows the dishes), a small cream card sits at the bottom
     with "今日菜单 · N 道", the sentence and one row of same-size numbers. Text sits on cream or on a darkened
     top, so light photos stay readable."""
-    im = Image.new("RGB", (W, H), CREAM)
+    im = Card(CREAM)
     photos = st["photos"]
     collage(im, (0, 0, W, H), photos[:4], gap=8)  # no "+N" pill: the menu card and the chip cover the corners
     shade_top(im, 300, 200)
@@ -966,13 +1123,9 @@ def style_b_menu(st):
     hl = lines_of(d, st.get("head") or "", MIN_PX, inner, 1) if st.get("head") else []
     ph = 34 + 44 + (len(hl) * 50 + 10 if hl else 0) + 12 + 128 + 26
     top = H - 40 - ph
-    from PIL import ImageFilter as IF
-
-    sh = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(sh).rounded_rectangle((x0, top + 10, x1, H - 30), 30, fill=110)
-    im.paste(Image.new("RGB", (W, H), (0, 0, 0)), (0, 0), sh.filter(IF.GaussianBlur(16)))
+    im.add('<div style="%s;border-radius:30px;background-color:%s;box-shadow:0 10px 32px rgba(0,0,0,0.43)"></div>'
+           % (place((x0, top, x1, H - 40)), css(CREAM)))
     d = draw(im)
-    d.rounded_rectangle((x0, top, x1, H - 40), 30, fill=CREAM)
     mark("box", (x0, top, x1, H - 40))
     cx = W / 2
     y = top + 34 + 20
@@ -999,7 +1152,7 @@ def style_b_menu(st):
 def style_b_photo(st):
     """Magazine page with the photo as the hero (≥55 % of the card): slim masthead, the sentence on the photo,
     numbers and the full list (up to 6) below."""
-    im = Image.new("RGB", (W, H), CREAM)
+    im = Card(CREAM)
     d = draw(im)
     big, s1, s2 = st["mast"]
     brand_chip(im, W - 56, 48)
@@ -1046,15 +1199,8 @@ def style_b_photo(st):
     over = len(dish_lines) * 58 + (12 if dish_lines else 0) + len(hl) * 70 + (150 if facts_on_photo else 0)
     if over:
         sh = over + 120
-        g = Image.new("L", (1, sh))
-        for i in range(sh):
-            g.putpixel((0, i), int(215 * min(1, i / (sh * 0.6))))
-        mask = Image.new("L", (W - 112, sh))
-        mask.paste(g.resize((W - 112, sh)))
-        rm = round_mask(W - 112, p, 10).crop((0, p - sh, W - 112, p))
-        from PIL import ImageChops
-
-        im.paste(Image.new("RGB", (W - 112, sh), (0, 0, 0)), (56, int(y + p - sh)), ImageChops.multiply(mask, rm))
+        im.gradient((56, y + p - sh, W - 56, y + p), [(0, (0, 0, 0), 0), (0.6, (0, 0, 0), 215 / 255),
+                                                      (1, (0, 0, 0), 215 / 255)], "0 0 10px 10px")
         ty = y + p - over - 20
         for line in dish_lines:
             txt(d, (96, ty + 29), line, 42, (236, 236, 236), "lm")
@@ -1095,7 +1241,7 @@ def style_b(st):
         return style_b_menu(st) if len(st.get("rows") or []) >= 2 else style_b_meal(st)
     if st.get("photos"):
         return style_b_photo(st)
-    im = Image.new("RGB", (W, H), CREAM)
+    im = Card(CREAM)
     d = draw(im)
     big, s1, s2 = st["mast"]
     brand_chip(im, W - 56, 56)
@@ -1189,8 +1335,7 @@ def style_b(st):
     pad = max(0, spare) / max(1, gaps + 1)
     y = y0 + pad
     if head:
-        ImageDraw.Draw(im).text((156, y + qs * 1.9), "“", font=F(200), fill=TEAL, anchor="rs",
-                                stroke_width=5, stroke_fill=TEAL)
+        d.text((156, y + qs * 1.9), "“", font=F(200), fill=TEAL, anchor="rs", stroke_width=5, stroke_fill=TEAL)
         for line in lines_of(d, head, qs, W - 230, 3):
             txt(d, (170, y + qs * 0.95), line, qs, INK, "ls", bold=True)
             y += int(qs * 1.32)
@@ -1240,7 +1385,7 @@ def tile(d, box, fill=TILE):
 
 
 def style_c(st):
-    im = Image.new("RGB", (W, H), DARK)
+    im = Card(DARK)
     d = draw(im)
     txt(d, (44, 86), fit(d, st.get("kicker", ""), 48, W - 520)[0], 48, WHITE, "lm", bold=True)
     brand_chip(im, W - 44, 56)
@@ -1425,13 +1570,8 @@ def photo_overlay(im, d, box, hero, ring_, sub, st):
     if ring_:
         need = max(need, 260)
     sh = int(need + 140)
-    g = Image.new("L", (1, sh))
-    for i in range(sh):
-        g.putpixel((0, i), int(225 * min(1, i / (sh * 0.55))))
-    from PIL import ImageChops
-
-    mask = ImageChops.multiply(g.resize((x1 - x0, sh)), round_mask(x1 - x0, y1 - y0, 36).crop((0, y1 - y0 - sh, x1 - x0, y1 - y0)))
-    im.paste(Image.new("RGB", (x1 - x0, sh), (0, 0, 0)), (x0, y1 - sh), mask)
+    im.gradient((x0, y1 - sh, x1, y1), [(0, (0, 0, 0), 0), (0.55, (0, 0, 0), 225 / 255), (1, (0, 0, 0), 225 / 255)],
+                "0 0 36px 36px")
     y = y1 - need + 10
     for ln in lines:
         txt(d, (x0 + 40, y + 27), ln, 40, (225, 225, 225), "lm")
@@ -1493,11 +1633,9 @@ def layout_problems():
 
 
 def setup():
-    global Image, ImageDraw, ImageFont, ImageFilter, F
+    global Image, ImageFilter
     require_pillow()
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont  # noqa: F811
-
-    F = phone_fonts(font_loader())
+    from PIL import Image, ImageFilter  # noqa: F811
 
 
 def main():
@@ -1512,7 +1650,7 @@ def main():
         sys.exit("Invalid JSON spec: %s" % error)
     setup()
     del LAYOUT[:]
-    render(kind, clean(spec)).save(out, optimize=True)
+    render(kind, clean(spec)).save(out)
     problems = layout_problems()
     print("WARN: " + "; ".join(problems[:5]) if problems else "OK " + out)
 

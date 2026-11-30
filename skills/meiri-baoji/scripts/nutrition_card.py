@@ -9,11 +9,15 @@ The spec is JSON (from a file, or stdin when '-' or omitted):
 Values are strings so ranges stay ranges. Only "meal" and "kcal" are required; missing
 nutrients show "—". The card never shows scores or good/bad labels.
 """
+# An HTML page drawn by the Cloud Computer's toolbox renderer (takumi); see _common.render_html.
 import sys
 
-from _common import font_loader, read_spec, require_pillow, wrap
+from _common import FONTS, esc, read_spec, render_html
 
 USAGE = __doc__
+W = 900
+CELLS = (("蛋白质", "protein", "#E85D5D"), ("碳水", "carb", "#E0A526"), ("脂肪", "fat", "#4A9BD9"),
+         ("纤维", "fiber", "#4CAF7A"))
 
 
 def main():
@@ -21,44 +25,30 @@ def main():
     out = sys.argv[1]
     if not spec.get("meal") or not spec.get("kcal"):
         sys.exit("spec needs at least meal and kcal")
-    require_pillow()
-    from PIL import Image, ImageDraw
-
-    F = font_loader()
-    W = 900
-    probe = ImageDraw.Draw(Image.new("RGB", (W, 10)))
-    tip_lines = wrap(probe, spec.get("tip", ""), F(32), W - 160)[:4] if spec.get("tip") else []
-    H = 420 + (60 + 46 * len(tip_lines) if tip_lines else 0) + 70
-
-    im = Image.new("RGB", (W, H), "#FFF8F0")
-    d = ImageDraw.Draw(im)
-    d.rounded_rectangle((30, 30, W - 30, H - 30), 36, fill="#FFFFFF", outline="#F2D9C0", width=3)
-    d.rounded_rectangle((30, 30, W - 30, 150), 36, fill="#FF8A4C")
-    d.rectangle((30, 100, W - 30, 150), fill="#FF8A4C")
-    d.text((70, 62), "%s · 约 %s 千卡" % (spec["meal"], spec["kcal"]), font=F(44), fill="white")
-
-    cells = [("蛋白质", "protein", "#E85D5D"), ("碳水", "carb", "#E0A526"), ("脂肪", "fat", "#4A9BD9"), ("纤维", "fiber", "#4CAF7A")]
-    cw = (W - 140) // 4
-    for i, (label, key, color) in enumerate(cells):
-        x = 70 + i * cw
+    cells = ""
+    for label, key, color in CELLS:
         value = str(spec.get(key) or "—")
-        d.rounded_rectangle((x, 190, x + cw - 16, 340), 22, fill="#FAFAFA", outline=color, width=3)
-        d.text((x + 20, 205), label, font=F(28), fill="#555555")
-        size = 44
-        while size > 26 and d.textlength(value + " g", font=F(size)) > cw - 56:
-            size -= 2
-        d.text((x + 20, 260), value, font=F(size), fill=color)
-        if value != "—":
-            d.text((x + 24 + d.textlength(value, font=F(size)), 260 + size - 26), "g", font=F(24), fill="#777777")
-
-    y = 375
-    d.line((70, y, W - 70, y), fill="#EADBCB", width=2)
-    if tip_lines:
-        d.text((70, y + 20), "建议", font=F(26), fill="#FF8A4C")
-        for i, line in enumerate(tip_lines):
-            d.text((70, y + 60 + i * 46), line, font=F(32), fill="#333333")
-    d.text((70, H - 80), spec.get("note") or "估算值", font=F(22), fill="#AAAAAA")
-    im.save(out)
+        size = 44 if len(value) <= 5 else 36 if len(value) <= 7 else 28
+        unit = '<div style="font-size:24px;color:#777777;margin-left:4px">g</div>' if value != "—" else ""
+        cells += f'''<div style="flex:1;display:flex;flex-direction:column;gap:14px;height:150px;padding:14px 18px;
+            background-color:#FAFAFA;border:3px solid {color};border-radius:22px">
+          <div style="font-size:28px;color:#555555">{label}</div>
+          <div style="display:flex;align-items:baseline"><div style="font-size:{size}px;color:{color}">{esc(value)}</div>
+            {unit}</div></div>'''
+    tip = f'''<div style="display:flex;flex-direction:column;gap:12px;padding-top:20px;border-top:2px solid #EADBCB">
+        <div style="font-size:26px;color:#FF8A4C">建议</div>
+        <div style="font-size:32px;line-height:46px;color:#333333;display:block;-webkit-line-clamp:4;
+          overflow:hidden">{esc(spec["tip"])}</div></div>''' if spec.get("tip") else '<div style="border-top:2px solid #EADBCB"></div>'
+    page = f'''<div style="display:flex;padding:30px;background-color:#FFF8F0;font-family:{FONTS};line-height:1.3">
+      <div style="flex:1;display:flex;flex-direction:column;background-color:#FFFFFF;border:3px solid #F2D9C0;
+        border-radius:36px;overflow:hidden">
+        <div style="display:flex;align-items:center;height:120px;padding:0 40px;background-color:#FF8A4C;
+          font-size:44px;color:#FFFFFF">{esc(spec["meal"])} · 约 {esc(spec["kcal"])} 千卡</div>
+        <div style="display:flex;flex-direction:column;gap:24px;padding:40px 40px 34px">
+          <div style="display:flex;gap:16px">{cells}</div>
+          {tip}
+          <div style="font-size:22px;color:#AAAAAA">{esc(spec.get("note") or "估算值")}</div></div></div></div>'''
+    render_html(page, out, W)
     print(out)
 
 

@@ -4,8 +4,9 @@
 usage: python3 tests/check_cards.py [out_dir] [spec.json ...]
 
 Without spec files it runs the built-in edge cases in styles A, B and C. Fails (exit 1) when two texts overlap, a text
-touches a progress bar, a text leaves its tile or the card. Set BAOJI_FONT to try another font (e.g. Noto Sans CJK, as
-on Linux). Each spec file carries "_kind" (meal, workout, daily, weekly) and may carry "style".
+touches a progress bar, a text leaves its tile or the card. Needs the toolbox renderer (takumi): run it on a Cloud
+Computer, or locally with a copy of the image's /opt/opentag/pi and fonts. Each spec file carries "_kind" (meal,
+workout, daily, weekly) and may carry "style".
 """
 import json
 import os
