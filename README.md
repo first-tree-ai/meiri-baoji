@@ -1,3 +1,5 @@
+> **Skill 已迁移（2026-11-30）：** 每日薄肌 Skill 现在在 [first-tree-ai/xiaota-skills](https://github.com/first-tree-ai/xiaota-skills/tree/main/skills/meiri-baoji)，以后只在那里改。本仓库只保留排行榜 MCP（Vercel `meiri-baoji-leaderboard`，代码在 release/0.5.2 等分支）。
+
 # 每日薄肌
 
 一个 [openTag](https://github.com/first-tree-ai/opentag) local Agent skill，让每个人自己的 personal agent 在饮食、运动、睡眠和补水上给你日常指导：目标访谈、饮食点评和营养估算、训练记录、运动和饮食计划、提醒与周复盘。整体怎么工作见 [运营方式](skills/meiri-baoji/references/operations.md)。
