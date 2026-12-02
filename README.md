@@ -1,4 +1,4 @@
-> **Skill 已迁移（2026-11-30）：** 每日薄肌 Skill 现在在 [first-tree-ai/xiaota-skills](https://github.com/first-tree-ai/xiaota-skills/tree/main/skills/meiri-baoji)，以后只在那里改。本仓库只保留排行榜 MCP（Vercel `meiri-baoji-leaderboard`，代码在 release/0.5.2 等分支）。
+> **已迁移，本仓库归档只读：** 每日薄肌 Skill（2026-11-30）和排行榜 MCP（2026-12-02）都移到了 [first-tree-ai/xiaota-skills/skills/meiri-baoji](https://github.com/first-tree-ai/xiaota-skills/tree/main/skills/meiri-baoji)：Skill 在 `skill/`，MCP 在 `mcp/`（来自本仓库 feat/baoji-agent-mode af48fc7）。Vercel `meiri-baoji-leaderboard` 现在从那里部署（`scripts/deploy-mcp.sh meiri-baoji`），地址不变。
 
 # 每日薄肌
 
